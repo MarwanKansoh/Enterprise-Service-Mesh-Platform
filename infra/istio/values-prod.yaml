@@ -1,0 +1,136 @@
+global:
+  meshID: mesh1
+  multiCluster:
+    clusterName: mesh-cluster
+  network: network1
+  
+pilot:
+  env:
+    PILOT_ENABLE_WORKLOAD_ENTRY_AUTOREGISTRATION: true
+    PILOT_ENABLE_CROSS_CLUSTER_WORKLOAD_ENTRY: true
+    PILOT_SCOPE_GATEWAY_TO_NAMESPACE: true
+    PILOT_ENABLE_AMBIENT: false
+  
+  resources:
+    requests:
+      cpu: 500m
+      memory: 2Gi
+    limits:
+      cpu: 2
+      memory: 4Gi
+  
+  autoscaleEnabled: true
+  autoscaleMin: 3
+  autoscaleMax: 10
+
+istiodRemote:
+  enabled: false
+
+gateways:
+  istio-ingressgateway:
+    enabled: true
+    autoscaleEnabled: true
+    autoscaleMin: 3
+    autoscaleMax: 10
+    
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 2
+        memory: 1Gi
+    
+    service:
+      type: LoadBalancer
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+        service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+        service.beta.kubernetes.io/aws-load-balancer-backend-protocol: "tcp"
+    
+    ports:
+    - port: 15021
+      targetPort: 15021
+      name: status-port
+    - port: 80
+      targetPort: 8080
+      name: http2
+    - port: 443
+      targetPort: 8443
+      name: https
+    - port: 15443
+      targetPort: 15443
+      name: tls
+  
+  istio-egressgateway:
+    enabled: true
+    autoscaleEnabled: true
+    autoscaleMin: 2
+    autoscaleMax: 5
+    
+    resources:
+      requests:
+        cpu: 100m
+        memory: 128Mi
+      limits:
+        cpu: 1
+        memory: 512Mi
+
+telemetry:
+  v2:
+    enabled: true
+    prometheus:
+      configOverride:
+        metric_relabeling_configs:
+        - source_labels: [__name__]
+          regex: 'istio_.*'
+          target_label: __tmp_istio_metric
+        - source_labels: [__tmp_istio_metric]
+          regex: '.*'
+          target_label: __name__
+          replacement: '${1}'
+
+meshConfig:
+  defaultConfig:
+    proxyStatsMatcher:
+      inclusionRegexps:
+      - ".*outlier_detection.*"
+      - ".*circuit_breakers.*"
+      - ".*upstream_rq_retry.*"
+      - ".*_cx_.*"
+    
+    holdApplicationUntilProxyStarts: true
+    
+    tracing:
+      sampling: 1.0
+      custom_tags:
+        cluster_name:
+          literal:
+            value: "mesh-cluster"
+        region:
+          environment:
+            name: AWS_REGION
+  
+  trustDomain: cluster.local
+  
+  defaultProviders:
+    metrics:
+    - prometheus
+    tracing:
+    - jaeger
+    accessLogging:
+    - envoy
+  
+  extensionProviders:
+  - name: jaeger
+    envoyOtelAls:
+      service: jaeger-collector.istio-system.svc.cluster.local
+      port: 14250
+  
+  - name: prometheus
+    prometheus:
+      configOverride:
+        metric_relabeling_configs:
+        - source_labels: [__name__]
+          regex: 'istio_.*'
+          target_label: __tmp_istio_metric

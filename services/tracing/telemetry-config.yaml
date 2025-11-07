@@ -1,0 +1,137 @@
+apiVersion: telemetry.istio.io/v1alpha1
+kind: Telemetry
+metadata:
+  name: default
+  namespace: istio-system
+spec:
+  metrics:
+  - providers:
+    - name: prometheus
+  - overrides:
+    - match:
+        metric: ALL_METRICS
+      tagOverrides:
+        request_protocol:
+          operation: UPSERT
+          value: "http"
+        response_code:
+          operation: UPSERT
+          value: "%{RESPONSE_CODE}"
+        source_workload:
+          operation: UPSERT
+          value: "%{SOURCE_WORKLOAD}"
+        destination_service:
+          operation: UPSERT
+          value: "%{DESTINATION_SERVICE_NAME}"
+  tracing:
+  - providers:
+    - name: jaeger
+  - customTags:
+      cluster_name:
+        literal:
+          value: "mesh-cluster"
+      region:
+        environment:
+          name: AWS_REGION
+      version:
+        header:
+          name: "x-version"
+          defaultValue: "unknown"
+  accessLogging:
+  - providers:
+    - name: otel
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: istio-observability
+  namespace: istio-system
+data:
+  custom_bootstrap.json: |
+    {
+      "stats_config": {
+        "stats_tags": [
+          {
+            "tag_name": "cluster_name",
+            "fixed_value": "mesh-cluster"
+          },
+          {
+            "tag_name": "region",
+            "fixed_value": "us-west-2"
+          }
+        ]
+      },
+      "tracing": {
+        "http": {
+          "name": "envoy.tracers.opentelemetry",
+          "typed_config": {
+            "@type": "type.googleapis.com/envoy.config.trace.v3.OpenTelemetryConfig",
+            "grpc_service": {
+              "envoy_grpc": {
+                "cluster_name": "jaeger-collector"
+              }
+            },
+            "service_name": "%{CLUSTER_NAME}-%{POD_NAME}"
+          }
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: istio-system
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 15s
+      evaluation_interval: 15s
+    
+    rule_files:
+    - "/etc/prometheus/rules/*.yml"
+    
+    scrape_configs:
+    - job_name: 'istio-mesh'
+      kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+          - istio-system
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: istio-telemetry;prometheus
+    
+    - job_name: 'istio-policy'
+      kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+          - istio-system
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: istio-policy;http-monitoring
+    
+    - job_name: 'istio-telemetry'
+      kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+          - istio-system
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: istio-telemetry;http-monitoring
+    
+    - job_name: 'pilot'
+      kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names:
+          - istio-system
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_service_name, __meta_kubernetes_endpoint_port_name]
+        action: keep
+        regex: istio-pilot;http-monitoring

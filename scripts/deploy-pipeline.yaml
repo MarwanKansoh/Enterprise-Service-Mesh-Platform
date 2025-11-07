@@ -1,0 +1,156 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mesh-infrastructure
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/enterprise/mesh-platform
+    targetRevision: HEAD
+    path: infra/
+    helm:
+      valueFiles:
+      - values-prod.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: istio-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+    - PrunePropagationPolicy=foreground
+    - PruneLast=true
+  ignoreDifferences:
+  - group: apps
+    kind: Deployment
+    jsonPointers:
+    - /spec/replicas
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mesh-policies
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/enterprise/mesh-platform
+    targetRevision: HEAD
+    path: policies/
+  destination:
+    server: https://kubernetes.default.svc
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+    - CreateNamespace=true
+  syncHooks:
+  - name: pre-sync-validation
+    phase: PreSync
+    hook: |
+      #!/bin/bash
+      echo "Validating mesh policies before sync..."
+      find . -name "*.yaml" -exec istioctl analyze -f {} \;
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mesh-deployment-config
+  namespace: argocd
+data:
+  pre-deploy.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    
+    echo "🔍 Pre-deployment validation"
+    
+    # Validate Istio configuration
+    find . -name "*.yaml" -type f | while read -r file; do
+        echo "Validating: $file"
+        istioctl analyze -f "$file" || exit 1
+    done
+    
+    # Check cluster readiness
+    kubectl get nodes -o wide
+    kubectl get pods -n istio-system
+    
+    # Validate certificates
+    kubectl get secrets -n istio-system -o json | \
+    jq -r '.items[] | select(.type=="kubernetes.io/tls") | .metadata.name' | \
+    while read -r secret; do
+        echo "Checking certificate: $secret"
+        kubectl get secret "$secret" -n istio-system -o jsonpath='{.data.tls\.crt}' | \
+        base64 -d | openssl x509 -noout -dates
+    done
+    
+    echo "✅ Pre-deployment validation completed"
+  
+  canary-deploy.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    
+    SERVICE_NAME="$1"
+    NAMESPACE="$2"
+    NEW_VERSION="$3"
+    CANARY_WEIGHT="${4:-10}"
+    
+    echo "🚀 Starting canary deployment for $SERVICE_NAME"
+    
+    # Update VirtualService for canary routing
+    kubectl patch virtualservice "$SERVICE_NAME-vs" -n "$NAMESPACE" --type='json' -p="[
+      {
+        \"op\": \"replace\",
+        \"path\": \"/spec/http/0/route/0/weight\",
+        \"value\": $((100 - CANARY_WEIGHT))
+      },
+      {
+        \"op\": \"replace\",
+        \"path\": \"/spec/http/0/route/1/weight\",
+        \"value\": $CANARY_WEIGHT
+      },
+      {
+        \"op\": \"replace\",
+        \"path\": \"/spec/http/0/route/1/destination/subset\",
+        \"value\": \"$NEW_VERSION\"
+      }
+    ]"
+    
+    echo "⏳ Monitoring canary deployment..."
+    sleep 60
+    
+    # Check error rates
+    ERROR_RATE=$(kubectl exec -n istio-system deployment/prometheus -- \
+      promtool query instant 'rate(istio_request_total{destination_service_name="'$SERVICE_NAME'",response_code!~"2.."}[5m]) / rate(istio_request_total{destination_service_name="'$SERVICE_NAME'"}[5m])' | \
+      grep -o '[0-9.]*' | head -1)
+    
+    if (( $(echo "$ERROR_RATE > 0.05" | bc -l) )); then
+        echo "❌ High error rate detected: $ERROR_RATE. Rolling back..."
+        kubectl patch virtualservice "$SERVICE_NAME-vs" -n "$NAMESPACE" --type='json' -p="[
+          {\"op\": \"replace\", \"path\": \"/spec/http/0/route/0/weight\", \"value\": 100},
+          {\"op\": \"replace\", \"path\": \"/spec/http/0/route/1/weight\", \"value\": 0}
+        ]"
+        exit 1
+    fi
+    
+    echo "✅ Canary deployment successful. Error rate: $ERROR_RATE"
+  
+  rollback.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    
+    SERVICE_NAME="$1"
+    NAMESPACE="$2"
+    
+    echo "🔄 Rolling back $SERVICE_NAME in $NAMESPACE"
+    
+    # Reset to stable version
+    kubectl patch virtualservice "$SERVICE_NAME-vs" -n "$NAMESPACE" --type='json' -p="[
+      {\"op\": \"replace\", \"path\": \"/spec/http/0/route/0/weight\", \"value\": 100},
+      {\"op\": \"replace\", \"path\": \"/spec/http/0/route/1/weight\", \"value\": 0}
+    ]"
+    
+    echo "✅ Rollback completed"

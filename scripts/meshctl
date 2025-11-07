@@ -1,0 +1,273 @@
+#!/bin/bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MESH_CONFIG_DIR="${SCRIPT_DIR}/../"
+
+usage() {
+    cat << EOF
+meshctl - Enterprise Service Mesh Management CLI
+
+Usage:
+    meshctl <command> [options]
+
+Commands:
+    validate        Validate mesh configuration
+    register        Register a new service in the mesh
+    policy          Manage mesh policies
+    status          Check mesh status
+    trace           Query distributed traces
+    security        Security posture validation
+
+Options:
+    -h, --help      Show this help message
+    -v, --verbose   Enable verbose output
+    -n, --namespace Specify namespace (default: default)
+
+Examples:
+    meshctl validate --all
+    meshctl register --service myapp --namespace production
+    meshctl policy sync --environment prod
+    meshctl security audit --namespace production
+EOF
+}
+
+validate_mesh() {
+    local namespace="${1:-default}"
+    local all_namespaces="${2:-false}"
+    
+    echo "🔍 Validating mesh configuration..."
+    
+    if [[ "$all_namespaces" == "true" ]]; then
+        istioctl analyze --all-namespaces
+    else
+        istioctl analyze -n "$namespace"
+    fi
+    
+    echo "✅ Checking mTLS status..."
+    istioctl authn tls-check
+    
+    echo "✅ Validating proxy configuration..."
+    kubectl get pods -n "$namespace" -o jsonpath='{.items[*].metadata.name}' | \
+    xargs -I {} istioctl proxy-config cluster {}.${namespace} --fqdn
+}
+
+register_service() {
+    local service_name="$1"
+    local namespace="${2:-default}"
+    local version="${3:-v1}"
+    
+    echo "📝 Registering service: $service_name in namespace: $namespace"
+    
+    cat << EOF | kubectl apply -f -
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: $service_name
+  namespace: $namespace
+  labels:
+    app: $service_name
+---
+apiVersion: security.istio.io/v1beta1
+kind: PeerAuthentication
+metadata:
+  name: $service_name-mtls
+  namespace: $namespace
+spec:
+  selector:
+    matchLabels:
+      app: $service_name
+  mtls:
+    mode: STRICT
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: $service_name-authz
+  namespace: $namespace
+spec:
+  selector:
+    matchLabels:
+      app: $service_name
+  action: ALLOW
+  rules:
+  - from:
+    - source:
+        principals: ["cluster.local/ns/$namespace/sa/$service_name"]
+EOF
+    
+    echo "✅ Service $service_name registered successfully"
+}
+
+sync_policies() {
+    local environment="$1"
+    local config_path="${MESH_CONFIG_DIR}/policies"
+    
+    echo "🔄 Syncing policies for environment: $environment"
+    
+    find "$config_path" -name "*.yaml" -type f | while read -r policy_file; do
+        echo "Applying policy: $(basename "$policy_file")"
+        envsubst < "$policy_file" | kubectl apply -f -
+    done
+    
+    echo "✅ Policy sync completed"
+}
+
+check_status() {
+    echo "📊 Mesh Status Report"
+    echo "===================="
+    
+    echo "🔧 Control Plane Status:"
+    kubectl get pods -n istio-system
+    
+    echo -e "\n🌐 Gateway Status:"
+    kubectl get gateway -A
+    
+    echo -e "\n🔒 mTLS Status:"
+    istioctl authn tls-check
+    
+    echo -e "\n📈 Proxy Status:"
+    istioctl proxy-status
+}
+
+security_audit() {
+    local namespace="${1:-default}"
+    
+    echo "🔐 Security Audit for namespace: $namespace"
+    echo "==========================================="
+    
+    echo "🔍 Checking PeerAuthentication policies:"
+    kubectl get peerauthentication -n "$namespace"
+    
+    echo -e "\n🔍 Checking AuthorizationPolicy:"
+    kubectl get authorizationpolicy -n "$namespace"
+    
+    echo -e "\n🔍 Checking NetworkPolicy:"
+    kubectl get networkpolicy -n "$namespace"
+    
+    echo -e "\n🔍 Certificate expiry check:"
+    kubectl get secrets -n "$namespace" -o json | \
+    jq -r '.items[] | select(.type=="kubernetes.io/tls") | .metadata.name' | \
+    while read -r secret; do
+        echo "Checking certificate in secret: $secret"
+        kubectl get secret "$secret" -n "$namespace" -o jsonpath='{.data.tls\.crt}' | \
+        base64 -d | openssl x509 -noout -dates
+    done
+}
+
+query_traces() {
+    local service_name="$1"
+    local time_range="${2:-1h}"
+    
+    echo "🔍 Querying traces for service: $service_name (last $time_range)"
+    
+    # Port forward to Jaeger if not accessible
+    kubectl port-forward -n istio-system svc/jaeger-query 16686:16686 &
+    local pf_pid=$!
+    
+    sleep 2
+    
+    # Query traces using Jaeger API
+    curl -s "http://localhost:16686/api/traces?service=$service_name&lookback=${time_range}" | \
+    jq '.data[] | {traceID: .traceID, duration: .duration, spans: (.spans | length)}'
+    
+    kill $pf_pid 2>/dev/null || true
+}
+
+main() {
+    local command="${1:-}"
+    local namespace="default"
+    local verbose=false
+    
+    case "$command" in
+        validate)
+            shift
+            local all_flag=false
+            while [[ $# -gt 0 ]]; do
+                case $1 in
+                    --all) all_flag=true; shift ;;
+                    -n|--namespace) namespace="$2"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            validate_mesh "$namespace" "$all_flag"
+            ;;
+        register)
+            shift
+            local service_name=""
+            local version="v1"
+            while [[ $# -gt 0 ]]; do
+                case $1 in
+                    --service) service_name="$2"; shift 2 ;;
+                    -n|--namespace) namespace="$2"; shift 2 ;;
+                    --version) version="$2"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            [[ -z "$service_name" ]] && { echo "Error: --service is required"; exit 1; }
+            register_service "$service_name" "$namespace" "$version"
+            ;;
+        policy)
+            shift
+            local subcommand="${1:-}"
+            case "$subcommand" in
+                sync)
+                    shift
+                    local environment="prod"
+                    while [[ $# -gt 0 ]]; do
+                        case $1 in
+                            --environment) environment="$2"; shift 2 ;;
+                            *) shift ;;
+                        esac
+                    done
+                    sync_policies "$environment"
+                    ;;
+                *) echo "Unknown policy subcommand: $subcommand"; exit 1 ;;
+            esac
+            ;;
+        status)
+            check_status
+            ;;
+        security)
+            shift
+            local subcommand="${1:-}"
+            case "$subcommand" in
+                audit)
+                    shift
+                    while [[ $# -gt 0 ]]; do
+                        case $1 in
+                            -n|--namespace) namespace="$2"; shift 2 ;;
+                            *) shift ;;
+                        esac
+                    done
+                    security_audit "$namespace"
+                    ;;
+                *) echo "Unknown security subcommand: $subcommand"; exit 1 ;;
+            esac
+            ;;
+        trace)
+            shift
+            local service_name=""
+            local time_range="1h"
+            while [[ $# -gt 0 ]]; do
+                case $1 in
+                    --service) service_name="$2"; shift 2 ;;
+                    --time) time_range="$2"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            [[ -z "$service_name" ]] && { echo "Error: --service is required"; exit 1; }
+            query_traces "$service_name" "$time_range"
+            ;;
+        -h|--help|help)
+            usage
+            ;;
+        *)
+            echo "Unknown command: $command"
+            usage
+            exit 1
+            ;;
+    esac
+}
+
+main "$@"

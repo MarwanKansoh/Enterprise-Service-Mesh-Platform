@@ -1,0 +1,227 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opa-policies
+  namespace: istio-system
+data:
+  mesh-compliance.rego: |
+    package istio.authz
+    
+    import future.keywords.if
+    import future.keywords.in
+    
+    # Deny by default
+    default allow := false
+    
+    # Allow if service has proper mTLS configuration
+    allow if {
+        input.attributes.source.certificate_fingerprint
+        input.attributes.destination.certificate_fingerprint
+        valid_mtls_mode
+    }
+    
+    # Validate mTLS mode is STRICT
+    valid_mtls_mode if {
+        input.attributes.metadataContext.filterMetadata["envoy.common.mtls"].mtls_mode == "STRICT"
+    }
+    
+    # Allow health checks
+    allow if {
+        input.attributes.request.http.path in ["/health", "/healthz", "/readyz", "/metrics"]
+        input.attributes.request.http.method == "GET"
+    }
+    
+    # Require service account authentication
+    allow if {
+        input.attributes.source.principal
+        startswith(input.attributes.source.principal, "cluster.local/ns/")
+        valid_service_account
+    }
+    
+    valid_service_account if {
+        # Extract namespace and service account from principal
+        principal_parts := split(input.attributes.source.principal, "/")
+        count(principal_parts) == 4
+        principal_parts[0] == "cluster.local"
+        principal_parts[1] == "ns"
+        # Namespace must not be empty
+        count(principal_parts[2]) > 0
+        principal_parts[3] == "sa"
+    }
+    
+    # Compliance rules for production workloads
+    production_compliance if {
+        input.attributes.destination.labels["environment"] == "production"
+        input.attributes.source.labels["compliance"] == "required"
+        valid_encryption
+        valid_authorization
+    }
+    
+    valid_encryption if {
+        input.attributes.connection.mtls
+    }
+    
+    valid_authorization if {
+        input.attributes.source.principal
+        allowed_principals[input.attributes.source.principal]
+    }
+    
+    # Define allowed principals for production services
+    allowed_principals := {
+        "cluster.local/ns/production/sa/frontend",
+        "cluster.local/ns/production/sa/backend",
+        "cluster.local/ns/production/sa/database",
+        "cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"
+    }
+  
+  network-policies.rego: |
+    package kubernetes.admission
+    
+    import future.keywords.if
+    import future.keywords.in
+    
+    # Deny pods without proper network policies
+    deny[msg] if {
+        input.request.kind.kind == "Pod"
+        input.request.operation == "CREATE"
+        not has_network_policy
+        msg := "Pod must have associated NetworkPolicy"
+    }
+    
+    # Require service mesh injection
+    deny[msg] if {
+        input.request.kind.kind == "Pod"
+        input.request.operation == "CREATE"
+        not has_sidecar_injection
+        msg := "Pod must have istio-injection=enabled label on namespace"
+    }
+    
+    has_network_policy if {
+        # Check if namespace has default deny policy
+        input.request.object.metadata.namespace
+        # This would need to query the cluster for existing NetworkPolicies
+        # In practice, this would be implemented with external data
+    }
+    
+    has_sidecar_injection if {
+        input.request.object.metadata.labels["istio-injection"] == "enabled"
+    }
+    
+    has_sidecar_injection if {
+        input.request.object.metadata.annotations["sidecar.istio.io/inject"] == "true"
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opa-istio
+  namespace: istio-system
+  labels:
+    app: opa-istio
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: opa-istio
+  template:
+    metadata:
+      labels:
+        app: opa-istio
+    spec:
+      containers:
+      - name: opa
+        image: openpolicyagent/opa:0.58.0-envoy
+        ports:
+        - containerPort: 8181
+        - containerPort: 9191
+        args:
+        - "run"
+        - "--server"
+        - "--config-file=/config/config.yaml"
+        - "/policies"
+        volumeMounts:
+        - name: opa-policies
+          mountPath: /policies
+        - name: opa-config
+          mountPath: /config
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8181
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health?bundle=true
+            port: 8181
+          initialDelaySeconds: 10
+          periodSeconds: 5
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "256Mi"
+            cpu: "200m"
+      volumes:
+      - name: opa-policies
+        configMap:
+          name: opa-policies
+      - name: opa-config
+        configMap:
+          name: opa-config
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: opa-config
+  namespace: istio-system
+data:
+  config.yaml: |
+    services:
+      authz:
+        url: http://localhost:8181
+    
+    bundles:
+      authz:
+        resource: "/policies"
+    
+    decision_logs:
+      console: true
+    
+    plugins:
+      envoy_ext_authz_grpc:
+        addr: :9191
+        query: data.istio.authz.allow
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: opa-istio
+  namespace: istio-system
+  labels:
+    app: opa-istio
+spec:
+  selector:
+    app: opa-istio
+  ports:
+  - name: grpc
+    port: 9191
+    targetPort: 9191
+  - name: http
+    port: 8181
+    targetPort: 8181
+---
+apiVersion: security.istio.io/v1beta1
+kind: AuthorizationPolicy
+metadata:
+  name: opa-ext-authz
+  namespace: istio-system
+spec:
+  action: CUSTOM
+  provider:
+    name: opa-ext-authz
+  rules:
+  - to:
+    - operation:
+        methods: ["GET", "POST", "PUT", "DELETE"]

@@ -1,0 +1,62 @@
+apiVersion: eksctl.io/v1alpha5
+kind: ClusterConfig
+
+metadata:
+  name: mesh-cluster
+  region: us-west-2
+  version: "1.28"
+
+vpc:
+  enableDnsHostnames: true
+  enableDnsSupport: true
+  cidr: "10.0.0.0/16"
+  nat:
+    gateway: HighlyAvailable
+
+iam:
+  withOIDC: true
+  serviceAccounts:
+  - metadata:
+      name: istio-system
+      namespace: istio-system
+    wellKnownPolicies:
+      certManager: true
+      awsLoadBalancerController: true
+    attachPolicyARNs:
+    - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+    - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+
+nodeGroups:
+- name: mesh-workers
+  instanceType: m5.xlarge
+  desiredCapacity: 6
+  minSize: 3
+  maxSize: 20
+  volumeSize: 100
+  ssh:
+    allow: false
+  iam:
+    attachPolicyARNs:
+    - arn:aws:iam::aws:policy/AmazonEKSWorkerNodePolicy
+    - arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy
+    - arn:aws:iam::aws:policy/AmazonEC2ContainerRegistryReadOnly
+  labels:
+    mesh: "enabled"
+  taints:
+  - key: mesh
+    value: "true"
+    effect: NoSchedule
+
+addons:
+- name: vpc-cni
+  version: latest
+- name: coredns
+  version: latest
+- name: kube-proxy
+  version: latest
+- name: aws-ebs-csi-driver
+  version: latest
+
+cloudWatch:
+  clusterLogging:
+    enable: ["api", "audit", "authenticator", "controllerManager", "scheduler"]
