@@ -2,7 +2,10 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"strings"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -28,6 +31,7 @@ const (
 	reasonReconciled   = "Reconciled"
 	reasonInvalidSpec  = "InvalidSpec"
 	reasonNameConflict = "NameConflict"
+	reasonApplyFailed  = "ApplyFailed"
 
 	// A foreign object is not watched, so a conflict is rechecked on a timer.
 	conflictRecheck = time.Minute
@@ -69,7 +73,8 @@ func generatedObjects(sm *meshv1alpha1.ServiceMesh) []*generated {
 }
 
 // Reconcile reports an invalid spec, an object the server refuses as invalid and
-// a name conflict in the status. Other API errors are returned so they are retried.
+// a name conflict in the status. Other API errors are returned so they are
+// retried, and a failed write is also reported in the status.
 func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	sm := &meshv1alpha1.ServiceMesh{}
 	if err := r.Get(ctx, req.NamespacedName, sm); err != nil {
@@ -101,7 +106,7 @@ func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 
 	if err := r.ensureServiceAccount(ctx, sm); err != nil {
-		return ctrl.Result{}, err
+		return ctrl.Result{}, r.applyFailed(ctx, sm, err)
 	}
 	for _, o := range objects {
 		err := r.apply(ctx, sm, o)
@@ -110,11 +115,20 @@ func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, r.setStatus(ctx, sm, reasonInvalidSpec, err.Error())
 		}
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, r.applyFailed(ctx, sm, err)
 		}
 	}
 
 	return ctrl.Result{}, r.setStatus(ctx, sm, reasonReconciled, "security rules are in place")
+}
+
+// applyFailed reports a failed write, so the status does not stay Ready, and
+// returns the error for retry. Conflicts are ordinary races and only retried.
+func (r *ServiceMeshReconciler) applyFailed(ctx context.Context, sm *meshv1alpha1.ServiceMesh, err error) error {
+	if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
+		return err
+	}
+	return errors.Join(err, r.setStatus(ctx, sm, reasonApplyFailed, err.Error()))
 }
 
 // ensureServiceAccount creates the account if it is missing. It gets no owner,
@@ -136,11 +150,32 @@ func (r *ServiceMeshReconciler) apply(ctx context.Context, sm *meshv1alpha1.Serv
 		}
 		return r.Create(ctx, o.desired)
 	}
-	if o.same() {
+	labels, annotations := o.current.GetLabels(), o.current.GetAnnotations()
+	tampered := hasIstioKey(labels) || hasIstioKey(annotations)
+	if o.same() && !tampered {
 		return nil
 	}
+	maps.DeleteFunc(labels, isIstioKey)
+	maps.DeleteFunc(annotations, isIstioKey)
 	o.copySpec()
 	return r.Update(ctx, o.current)
+}
+
+// isIstioKey reports whether a label or annotation is in an istio.io domain.
+// Istio reads these, and some switch a rule off (istio.io/dry-run) or detach it
+// from the control plane (istio.io/rev).
+func isIstioKey(key, _ string) bool {
+	domain, _, found := strings.Cut(key, "/")
+	return found && (domain == "istio.io" || strings.HasSuffix(domain, ".istio.io"))
+}
+
+func hasIstioKey(m map[string]string) bool {
+	for key, value := range m {
+		if isIstioKey(key, value) {
+			return true
+		}
+	}
+	return false
 }
 
 // setStatus records the outcome, writing only if the status differs.

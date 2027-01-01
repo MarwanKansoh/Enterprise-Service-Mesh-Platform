@@ -121,6 +121,7 @@ func TestValidate(t *testing.T) {
 		{"bad selector key", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{"my app": "api"} }, `"my app"`},
 		{"bad selector value", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{"app": "a*"} }, `"a*"`},
 		{"prefixed label", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{"app.kubernetes.io/name": ""} }, ""},
+		{"root namespace", func(sm *meshv1alpha1.ServiceMesh) { sm.Namespace, sm.Spec.AllowedPrincipals = "istio-system", nil }, "whole mesh"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

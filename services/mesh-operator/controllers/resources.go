@@ -21,8 +21,15 @@ import (
 // from outside a service's own namespace.
 const GatewayPrincipal = "cluster.local/ns/istio-system/sa/istio-ingressgateway-service-account"
 
+// rootNamespace is Istio's root namespace. An AuthorizationPolicy there selects
+// pods in every namespace, and a PeerAuthentication with a selector is ignored.
+const rootNamespace = "istio-system"
+
 // Validate reports why a spec cannot be applied, or nil if it can.
 func Validate(sm *meshv1alpha1.ServiceMesh) error {
+	if sm.Namespace == rootNamespace {
+		return fmt.Errorf("namespace %q is not allowed: rules there would apply to the whole mesh", rootNamespace)
+	}
 	if msgs := validation.IsDNS1123Subdomain(sm.Spec.ServiceAccount); len(msgs) > 0 {
 		return fmt.Errorf("serviceAccount %q is not a valid name: %s", sm.Spec.ServiceAccount, strings.Join(msgs, "; "))
 	}

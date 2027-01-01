@@ -3,8 +3,10 @@ package controllers
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -346,8 +348,19 @@ func TestRefusedPolicyIsReported(t *testing.T) {
 	}
 }
 
+// editPolicy changes the generated policy by hand, so the next reconcile must write it.
+func editPolicy(t *testing.T, r *ServiceMeshReconciler) {
+	t.Helper()
+	authz := get(t, r, authzKey, &securityv1.AuthorizationPolicy{})
+	authz.Spec.Rules[0].From[0].Source.Principals = []string{"*"}
+	update(t, r, authz)
+}
+
 func TestTransientErrorIsRetried(t *testing.T) {
 	r := newReconciler(t, testMesh())
+	reconcile(t, r)
+	editPolicy(t, r)
+	working := r.Client
 	failPolicyWrites(r, apierrors.NewInternalError(errors.New("webhook unreachable")))
 
 	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: meshKey})
@@ -355,9 +368,105 @@ func TestTransientErrorIsRetried(t *testing.T) {
 	if !apierrors.IsInternalError(err) {
 		t.Errorf("error = %v, want the server's internal error", err)
 	}
-	if phase := get(t, r, meshKey, &meshv1alpha1.ServiceMesh{}).Status.Phase; phase == "Error" {
-		t.Error("a transient error must not set phase Error")
+	assertStatus(t, r, "Error", "ApplyFailed")
+	sm := get(t, r, meshKey, &meshv1alpha1.ServiceMesh{})
+	if got := meta.FindStatusCondition(sm.Status.Conditions, "Ready").Message; !strings.Contains(got, "webhook unreachable") {
+		t.Errorf("message = %q, want the error text", got)
 	}
+
+	r.Client = working
+	reconcile(t, r)
+
+	if got := principals(t, r); !slices.Equal(got, []string{frontend}) {
+		t.Errorf("principals = %v, want %v", got, frontend)
+	}
+	assertStatus(t, r, "Ready", "Reconciled")
+}
+
+func TestAccountFailureIsReported(t *testing.T) {
+	r := newReconciler(t, testMesh())
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			return apierrors.NewForbidden(corev1.Resource("serviceaccounts"), "api", errors.New("no permission"))
+		},
+	})
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: meshKey})
+
+	if !apierrors.IsForbidden(err) {
+		t.Errorf("error = %v, want the server's refusal", err)
+	}
+	assertStatus(t, r, "Error", "ApplyFailed")
+}
+
+func TestStatusFailureIsReturnedToo(t *testing.T) {
+	r := newReconciler(t, testMesh())
+	failPolicyWrites(r, apierrors.NewInternalError(errors.New("webhook unreachable")))
+	statusFailure := errors.New("status refused")
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return statusFailure
+		},
+	})
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: meshKey})
+
+	if !apierrors.IsInternalError(err) || !errors.Is(err, statusFailure) {
+		t.Errorf("error = %v, want both failures", err)
+	}
+}
+
+func TestWriteConflictLeavesStatusAlone(t *testing.T) {
+	resource := securityv1.Resource("authorizationpolicies")
+	for name, failure := range map[string]error{
+		"conflict":       apierrors.NewConflict(resource, "api-authz", errors.New("stale")),
+		"already exists": apierrors.NewAlreadyExists(resource, "api-authz"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newReconciler(t, testMesh())
+			reconcile(t, r)
+			editPolicy(t, r)
+			before := get(t, r, meshKey, &meshv1alpha1.ServiceMesh{}).ResourceVersion
+			failPolicyWrites(r, failure)
+
+			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: meshKey})
+
+			if !errors.Is(err, failure) {
+				t.Errorf("error = %v, want %v", err, failure)
+			}
+			if after := get(t, r, meshKey, &meshv1alpha1.ServiceMesh{}).ResourceVersion; after != before {
+				t.Error("status was written for an ordinary race")
+			}
+		})
+	}
+}
+
+func TestRemovesIstioMetadata(t *testing.T) {
+	r := newReconciler(t, testMesh())
+	reconcile(t, r)
+	objects := func() []client.Object {
+		return []client.Object{
+			get(t, r, mtlsKey, &securityv1.PeerAuthentication{}),
+			get(t, r, authzKey, &securityv1.AuthorizationPolicy{}),
+		}
+	}
+	for _, obj := range objects() {
+		obj.SetAnnotations(map[string]string{"istio.io/dry-run": "true", "security.istio.io/x": "y", "example.com/note": "keep"})
+		obj.SetLabels(map[string]string{"istio.io/rev": "other", "notistio.io/team": "payments"})
+		update(t, r, obj)
+	}
+
+	reconcile(t, r)
+
+	for _, obj := range objects() {
+		if got, want := obj.GetAnnotations(), map[string]string{"example.com/note": "keep"}; !maps.Equal(got, want) {
+			t.Errorf("%T annotations = %v, want %v", obj, got, want)
+		}
+		if got, want := obj.GetLabels(), map[string]string{"notistio.io/team": "payments"}; !maps.Equal(got, want) {
+			t.Errorf("%T labels = %v, want %v", obj, got, want)
+		}
+	}
+	assertStatus(t, r, "Ready", "Reconciled")
 }
 
 func TestConflictIsRecheckedAndClears(t *testing.T) {
