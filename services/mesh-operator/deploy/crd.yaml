@@ -47,12 +47,14 @@ spec:
                 description: AllowedMethods limits the HTTP methods. If empty, any
                   method is allowed.
                 items:
+                  minLength: 1
                   type: string
                 type: array
               allowedPaths:
                 description: AllowedPaths limits the HTTP paths. If empty, any path
                   is allowed.
                 items:
+                  minLength: 1
                   type: string
                 type: array
               allowedPrincipals:

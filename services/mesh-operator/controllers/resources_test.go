@@ -114,6 +114,13 @@ func TestValidate(t *testing.T) {
 		{"empty selector", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{} }, "selector"},
 		{"empty service account", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.ServiceAccount = "" }, "serviceAccount"},
 		{"bad service account name", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.ServiceAccount = "Not_A_Name" }, "serviceAccount"},
+		{"empty method", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.AllowedMethods = []string{"GET", ""} }, `allowedMethods entry ""`},
+		{"method with space", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.AllowedMethods = []string{"GET POST"} }, `"GET POST"`},
+		{"empty path", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.AllowedPaths = []string{""} }, `allowedPaths entry ""`},
+		{"path with tab", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.AllowedPaths = []string{"/a\tb"} }, `"/a\tb"`},
+		{"bad selector key", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{"my app": "api"} }, `"my app"`},
+		{"bad selector value", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{"app": "a*"} }, `"a*"`},
+		{"prefixed label", func(sm *meshv1alpha1.ServiceMesh) { sm.Spec.Selector = map[string]string{"app.kubernetes.io/name": ""} }, ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -2,8 +2,11 @@ package controllers
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	securityapi "istio.io/api/security/v1"
 	securityv1 "istio.io/client-go/pkg/apis/security/v1"
@@ -17,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	meshv1alpha1 "github.com/enterprise-mesh/operator/api/v1alpha1"
 )
@@ -272,4 +276,107 @@ func TestLeavesDeletedMeshAlone(t *testing.T) {
 	reconcile(t, r)
 
 	assertMissing(t, r, authzKey, &securityv1.AuthorizationPolicy{})
+}
+
+// webhookRefusal is how Istio's admission webhook refuses an object: code 400
+// and no reason.
+func webhookRefusal() error {
+	return &apierrors.StatusError{ErrStatus: metav1.Status{
+		Status:  metav1.StatusFailure,
+		Code:    http.StatusBadRequest,
+		Message: `admission webhook "validation.istio.io" denied the request: configuration is invalid`,
+	}}
+}
+
+// failPolicyWrites makes every create and update of an AuthorizationPolicy fail.
+func failPolicyWrites(r *ServiceMeshReconciler, failure error) {
+	isPolicy := func(obj client.Object) bool {
+		_, ok := obj.(*securityv1.AuthorizationPolicy)
+		return ok
+	}
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if isPolicy(obj) {
+				return failure
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if isPolicy(obj) {
+				return failure
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+}
+
+func TestRefusedPolicyIsReported(t *testing.T) {
+	invalid := apierrors.NewInvalid(securityv1.SchemeGroupVersion.WithKind("AuthorizationPolicy").GroupKind(), "api-authz", nil)
+	for name, refusal := range map[string]error{"webhook": webhookRefusal(), "schema": invalid} {
+		t.Run(name+" refuses an update", func(t *testing.T) {
+			r := newReconciler(t, testMesh())
+			reconcile(t, r)
+			before := get(t, r, mtlsKey, &securityv1.PeerAuthentication{}).ResourceVersion
+			// A new selector changes both Istio objects.
+			sm := get(t, r, meshKey, &meshv1alpha1.ServiceMesh{})
+			sm.Spec.Selector = map[string]string{"app": "api-v2"}
+			update(t, r, sm)
+			failPolicyWrites(r, refusal)
+
+			reconcile(t, r)
+
+			if after := get(t, r, mtlsKey, &securityv1.PeerAuthentication{}).ResourceVersion; after != before {
+				t.Errorf("PeerAuthentication changed from version %s to %s", before, after)
+			}
+			assertStatus(t, r, "Error", "InvalidSpec")
+			sm = get(t, r, meshKey, &meshv1alpha1.ServiceMesh{})
+			if got := meta.FindStatusCondition(sm.Status.Conditions, "Ready").Message; got != refusal.Error() {
+				t.Errorf("message = %q, want the server's %q", got, refusal.Error())
+			}
+		})
+		t.Run(name+" refuses a create", func(t *testing.T) {
+			r := newReconciler(t, testMesh())
+			failPolicyWrites(r, refusal)
+
+			reconcile(t, r)
+
+			assertMissing(t, r, mtlsKey, &securityv1.PeerAuthentication{})
+			assertStatus(t, r, "Error", "InvalidSpec")
+		})
+	}
+}
+
+func TestTransientErrorIsRetried(t *testing.T) {
+	r := newReconciler(t, testMesh())
+	failPolicyWrites(r, apierrors.NewInternalError(errors.New("webhook unreachable")))
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: meshKey})
+
+	if !apierrors.IsInternalError(err) {
+		t.Errorf("error = %v, want the server's internal error", err)
+	}
+	if phase := get(t, r, meshKey, &meshv1alpha1.ServiceMesh{}).Status.Phase; phase == "Error" {
+		t.Error("a transient error must not set phase Error")
+	}
+}
+
+func TestConflictIsRecheckedAndClears(t *testing.T) {
+	foreign := &securityv1.AuthorizationPolicy{ObjectMeta: metav1.ObjectMeta{Name: "api-authz", Namespace: "production"}}
+	r := newReconciler(t, testMesh(), foreign)
+
+	result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: meshKey})
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if result.RequeueAfter != time.Minute {
+		t.Errorf("RequeueAfter = %v, want 1m", result.RequeueAfter)
+	}
+	assertStatus(t, r, "Error", "NameConflict")
+
+	if err := r.Delete(context.Background(), foreign); err != nil {
+		t.Fatal(err)
+	}
+	reconcile(t, r)
+
+	assertStatus(t, r, "Ready", "Reconciled")
 }

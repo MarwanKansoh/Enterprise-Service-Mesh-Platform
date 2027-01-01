@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	securityv1 "istio.io/client-go/pkg/apis/security/v1"
@@ -27,6 +28,9 @@ const (
 	reasonReconciled   = "Reconciled"
 	reasonInvalidSpec  = "InvalidSpec"
 	reasonNameConflict = "NameConflict"
+
+	// A foreign object is not watched, so a conflict is rechecked on a timer.
+	conflictRecheck = time.Minute
 )
 
 // ServiceMeshReconciler turns each ServiceMesh into a service account, a
@@ -45,25 +49,27 @@ type generated struct {
 	exists   bool
 }
 
+// generatedObjects lists the Istio objects in the order they are applied. The
+// AuthorizationPolicy comes first, so a refused one leaves the other unchanged.
 func generatedObjects(sm *meshv1alpha1.ServiceMesh) []*generated {
 	wantPA, havePA := DesiredPeerAuthentication(sm), &securityv1.PeerAuthentication{}
 	wantAP, haveAP := DesiredAuthorizationPolicy(sm), &securityv1.AuthorizationPolicy{}
 	return []*generated{
 		{
-			desired: wantPA, current: havePA,
-			same:     func() bool { return proto.Equal(&havePA.Spec, &wantPA.Spec) },
-			copySpec: func() { wantPA.Spec.DeepCopyInto(&havePA.Spec) },
-		},
-		{
 			desired: wantAP, current: haveAP,
 			same:     func() bool { return proto.Equal(&haveAP.Spec, &wantAP.Spec) },
 			copySpec: func() { wantAP.Spec.DeepCopyInto(&haveAP.Spec) },
 		},
+		{
+			desired: wantPA, current: havePA,
+			same:     func() bool { return proto.Equal(&havePA.Spec, &wantPA.Spec) },
+			copySpec: func() { wantPA.Spec.DeepCopyInto(&havePA.Spec) },
+		},
 	}
 }
 
-// Reconcile returns API errors so they are retried. An invalid spec or a name
-// conflict is reported in the status instead, and nothing else is written.
+// Reconcile reports an invalid spec, an object the server refuses as invalid and
+// a name conflict in the status. Other API errors are returned so they are retried.
 func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	sm := &meshv1alpha1.ServiceMesh{}
 	if err := r.Get(ctx, req.NamespacedName, sm); err != nil {
@@ -88,7 +94,7 @@ func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 			return ctrl.Result{}, err
 		case !metav1.IsControlledBy(o.current, sm):
 			message := fmt.Sprintf("%T %q exists and was not created by this ServiceMesh", o.current, o.current.GetName())
-			return ctrl.Result{}, r.setStatus(ctx, sm, reasonNameConflict, message)
+			return ctrl.Result{RequeueAfter: conflictRecheck}, r.setStatus(ctx, sm, reasonNameConflict, message)
 		default:
 			o.exists = true
 		}
@@ -98,7 +104,12 @@ func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 	for _, o := range objects {
-		if err := r.apply(ctx, sm, o); err != nil {
+		err := r.apply(ctx, sm, o)
+		// Retrying cannot help: Istio's webhook refuses with BadRequest, the schema with Invalid.
+		if apierrors.IsInvalid(err) || apierrors.IsBadRequest(err) {
+			return ctrl.Result{}, r.setStatus(ctx, sm, reasonInvalidSpec, err.Error())
+		}
+		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}

@@ -3,7 +3,10 @@ package controllers
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
+	"unicode"
 
 	securityapi "istio.io/api/security/v1"
 	typeapi "istio.io/api/type/v1beta1"
@@ -27,6 +30,22 @@ func Validate(sm *meshv1alpha1.ServiceMesh) error {
 	if len(sm.Spec.Selector) == 0 {
 		return errors.New("selector must not be empty")
 	}
+	// Sorted, so the same spec always reports the same label.
+	for _, key := range slices.Sorted(maps.Keys(sm.Spec.Selector)) {
+		if msgs := validation.IsQualifiedName(key); len(msgs) > 0 {
+			return fmt.Errorf("selector key %q is not a valid label key: %s", key, strings.Join(msgs, "; "))
+		}
+		value := sm.Spec.Selector[key]
+		if msgs := validation.IsValidLabelValue(value); len(msgs) > 0 {
+			return fmt.Errorf("selector value %q is not a valid label value: %s", value, strings.Join(msgs, "; "))
+		}
+	}
+	if err := validateEntries("allowedMethods", sm.Spec.AllowedMethods); err != nil {
+		return err
+	}
+	if err := validateEntries("allowedPaths", sm.Spec.AllowedPaths); err != nil {
+		return err
+	}
 	ownAccounts := "cluster.local/ns/" + sm.Namespace + "/sa/"
 	for _, p := range sm.Spec.AllowedPrincipals {
 		if p == GatewayPrincipal {
@@ -35,6 +54,15 @@ func Validate(sm *meshv1alpha1.ServiceMesh) error {
 		name, ok := strings.CutPrefix(p, ownAccounts)
 		if !ok || len(validation.IsDNS1123Subdomain(name)) > 0 {
 			return fmt.Errorf("allowed principal %q must be the ingress gateway or name one account as %s<name>", p, ownAccounts)
+		}
+	}
+	return nil
+}
+
+func validateEntries(field string, values []string) error {
+	for _, v := range values {
+		if v == "" || strings.ContainsFunc(v, unicode.IsSpace) {
+			return fmt.Errorf("%s entry %q must not be empty or contain whitespace", field, v)
 		}
 	}
 	return nil

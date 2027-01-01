@@ -15,8 +15,10 @@ type ServiceMeshSpec struct {
 	// AllowedPrincipals lists the callers. If empty, nobody can call the service.
 	AllowedPrincipals []string `json:"allowedPrincipals,omitempty"`
 	// AllowedMethods limits the HTTP methods. If empty, any method is allowed.
+	// +kubebuilder:validation:items:MinLength=1
 	AllowedMethods []string `json:"allowedMethods,omitempty"`
 	// AllowedPaths limits the HTTP paths. If empty, any path is allowed.
+	// +kubebuilder:validation:items:MinLength=1
 	AllowedPaths []string `json:"allowedPaths,omitempty"`
 }
 
