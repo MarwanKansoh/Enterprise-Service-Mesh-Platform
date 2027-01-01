@@ -66,9 +66,17 @@ policies-validate: ## Validate security policies
 
 ##@ Operator
 
+CONTROLLER_GEN = go run sigs.k8s.io/controller-tools/cmd/controller-gen@v0.23.0
+
+operator-generate: ## Generate the operator's deepcopy code and CRD
+	@echo "⚙️  Generating operator code"
+	mkdir -p services/mesh-operator/deploy
+	cd services/mesh-operator && $(CONTROLLER_GEN) object paths=./api/...
+	cd services/mesh-operator && $(CONTROLLER_GEN) crd paths=./api/... output:crd:stdout > deploy/crd.yaml
+
 operator-build: ## Build mesh operator
 	@echo "🔨 Building mesh operator"
-	cd services/mesh-operator && go mod tidy && go build -o bin/manager main.go
+	cd services/mesh-operator && go build -o bin/manager .
 
 operator-deploy: ## Deploy mesh operator
 	@echo "🚀 Deploying mesh operator"

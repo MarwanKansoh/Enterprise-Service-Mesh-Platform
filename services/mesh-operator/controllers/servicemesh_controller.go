@@ -3,70 +3,164 @@ package controllers
 import (
 	"context"
 	"fmt"
-	"time"
 
-	"github.com/go-logr/logr"
+	"google.golang.org/protobuf/proto"
+	securityv1 "istio.io/client-go/pkg/apis/security/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	meshv1alpha1 "github.com/enterprise-mesh/operator/api/v1alpha1"
 )
 
+const (
+	conditionReady = "Ready"
+
+	reasonReconciled   = "Reconciled"
+	reasonInvalidSpec  = "InvalidSpec"
+	reasonNameConflict = "NameConflict"
+)
+
+// ServiceMeshReconciler turns each ServiceMesh into a service account, a
+// PeerAuthentication and an AuthorizationPolicy.
 type ServiceMeshReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
-	Log    logr.Logger
 }
 
-func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	log := r.Log.WithValues("servicemesh", req.NamespacedName)
-
-	var serviceMesh meshv1alpha1.ServiceMesh
-	if err := r.Get(ctx, req.NamespacedName, &serviceMesh); err != nil {
-		if errors.IsNotFound(err) {
-			return ctrl.Result{}, nil
-		}
-		return ctrl.Result{}, err
-	}
-
-	if err := r.ensureServiceAccount(ctx, &serviceMesh); err != nil {
-		log.Error(err, "Failed to ensure service account")
-		return ctrl.Result{RequeueAfter: time.Minute}, err
-	}
-
-	serviceMesh.Status.Phase = "Ready"
-	serviceMesh.Status.LastUpdated = metav1.Now()
-	if err := r.Status().Update(ctx, &serviceMesh); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	log.Info("ServiceMesh reconciled successfully")
-	return ctrl.Result{RequeueAfter: time.Hour}, nil
+// generated is one Istio object that belongs to a ServiceMesh.
+type generated struct {
+	desired, current client.Object
+	// same and copySpec act on current, comparing it with or taking desired's spec.
+	same     func() bool
+	copySpec func()
+	exists   bool
 }
 
-func (r *ServiceMeshReconciler) ensureServiceAccount(ctx context.Context, sm *meshv1alpha1.ServiceMesh) error {
-	sa := &corev1.ServiceAccount{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      sm.Spec.ServiceAccount,
-			Namespace: sm.Namespace,
+func generatedObjects(sm *meshv1alpha1.ServiceMesh) []*generated {
+	wantPA, havePA := DesiredPeerAuthentication(sm), &securityv1.PeerAuthentication{}
+	wantAP, haveAP := DesiredAuthorizationPolicy(sm), &securityv1.AuthorizationPolicy{}
+	return []*generated{
+		{
+			desired: wantPA, current: havePA,
+			same:     func() bool { return proto.Equal(&havePA.Spec, &wantPA.Spec) },
+			copySpec: func() { wantPA.Spec.DeepCopyInto(&havePA.Spec) },
+		},
+		{
+			desired: wantAP, current: haveAP,
+			same:     func() bool { return proto.Equal(&haveAP.Spec, &wantAP.Spec) },
+			copySpec: func() { wantAP.Spec.DeepCopyInto(&haveAP.Spec) },
 		},
 	}
-
-	if err := controllerutil.SetControllerReference(sm, sa, r.Scheme); err != nil {
-		return err
-	}
-
-	return r.Client.Create(ctx, sa)
 }
 
+// Reconcile returns API errors so they are retried. An invalid spec or a name
+// conflict is reported in the status instead, and nothing else is written.
+func (r *ServiceMeshReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	sm := &meshv1alpha1.ServiceMesh{}
+	if err := r.Get(ctx, req.NamespacedName, sm); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	// Recreating objects now would hold up a foreground deletion.
+	if !sm.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
+
+	if err := Validate(sm); err != nil {
+		return ctrl.Result{}, r.setStatus(ctx, sm, reasonInvalidSpec, err.Error())
+	}
+
+	// Check every name before writing, so a conflict never leaves half the objects changed.
+	objects := generatedObjects(sm)
+	for _, o := range objects {
+		err := r.Get(ctx, client.ObjectKeyFromObject(o.desired), o.current)
+		switch {
+		case apierrors.IsNotFound(err):
+		case err != nil:
+			return ctrl.Result{}, err
+		case !metav1.IsControlledBy(o.current, sm):
+			message := fmt.Sprintf("%T %q exists and was not created by this ServiceMesh", o.current, o.current.GetName())
+			return ctrl.Result{}, r.setStatus(ctx, sm, reasonNameConflict, message)
+		default:
+			o.exists = true
+		}
+	}
+
+	if err := r.ensureServiceAccount(ctx, sm); err != nil {
+		return ctrl.Result{}, err
+	}
+	for _, o := range objects {
+		if err := r.apply(ctx, sm, o); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	return ctrl.Result{}, r.setStatus(ctx, sm, reasonReconciled, "security rules are in place")
+}
+
+// ensureServiceAccount creates the account if it is missing. It gets no owner,
+// because running pods may still depend on it after the ServiceMesh is gone.
+func (r *ServiceMeshReconciler) ensureServiceAccount(ctx context.Context, sm *meshv1alpha1.ServiceMesh) error {
+	key := client.ObjectKey{Namespace: sm.Namespace, Name: sm.Spec.ServiceAccount}
+	err := r.Get(ctx, key, &corev1.ServiceAccount{})
+	if !apierrors.IsNotFound(err) {
+		return err
+	}
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}
+	return client.IgnoreAlreadyExists(r.Create(ctx, sa))
+}
+
+func (r *ServiceMeshReconciler) apply(ctx context.Context, sm *meshv1alpha1.ServiceMesh, o *generated) error {
+	if !o.exists {
+		if err := controllerutil.SetControllerReference(sm, o.desired, r.Scheme); err != nil {
+			return err
+		}
+		return r.Create(ctx, o.desired)
+	}
+	if o.same() {
+		return nil
+	}
+	o.copySpec()
+	return r.Update(ctx, o.current)
+}
+
+// setStatus records the outcome, writing only if the status differs.
+func (r *ServiceMeshReconciler) setStatus(ctx context.Context, sm *meshv1alpha1.ServiceMesh, reason, message string) error {
+	phase, status := "Error", metav1.ConditionFalse
+	if reason == reasonReconciled {
+		phase, status = "Ready", metav1.ConditionTrue
+	}
+
+	before := sm.Status.DeepCopy()
+	sm.Status.Phase = phase
+	sm.Status.ObservedGeneration = sm.Generation
+	meta.SetStatusCondition(&sm.Status.Conditions, metav1.Condition{
+		Type:               conditionReady,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: sm.Generation,
+	})
+	if equality.Semantic.DeepEqual(before, &sm.Status) {
+		return nil
+	}
+	return r.Status().Update(ctx, sm)
+}
+
+// SetupWithManager watches ServiceMesh specs and the Istio objects they own,
+// so edits and deletions of those objects are corrected.
 func (r *ServiceMeshReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&meshv1alpha1.ServiceMesh{}).
-		Owns(&corev1.ServiceAccount{}).
+		For(&meshv1alpha1.ServiceMesh{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		Owns(&securityv1.PeerAuthentication{}).
+		Owns(&securityv1.AuthorizationPolicy{}).
 		Complete(r)
 }

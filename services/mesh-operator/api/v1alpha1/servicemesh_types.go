@@ -4,36 +4,40 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// ServiceMeshSpec says who may call one service. Mutual TLS is always strict.
 type ServiceMeshSpec struct {
-	ServiceAccount     string            `json:"serviceAccount"`
-	Selector          map[string]string `json:"selector"`
-	AllowedPrincipals []string          `json:"allowedPrincipals,omitempty"`
-	AllowedMethods    []string          `json:"allowedMethods,omitempty"`
-	AllowedPaths      []string          `json:"allowedPaths,omitempty"`
-	MTLSMode          string            `json:"mtlsMode,omitempty"`
+	// ServiceAccount the service runs as. It is created if missing.
+	// +kubebuilder:validation:MinLength=1
+	ServiceAccount string `json:"serviceAccount"`
+	// Selector picks the service's pods by label.
+	// +kubebuilder:validation:MinProperties=1
+	Selector map[string]string `json:"selector"`
+	// AllowedPrincipals lists the callers. If empty, nobody can call the service.
+	AllowedPrincipals []string `json:"allowedPrincipals,omitempty"`
+	// AllowedMethods limits the HTTP methods. If empty, any method is allowed.
+	AllowedMethods []string `json:"allowedMethods,omitempty"`
+	// AllowedPaths limits the HTTP paths. If empty, any path is allowed.
+	AllowedPaths []string `json:"allowedPaths,omitempty"`
 }
 
+// ServiceMeshStatus reports whether the spec is in force.
 type ServiceMeshStatus struct {
-	Phase       string      `json:"phase,omitempty"`
-	LastUpdated metav1.Time `json:"lastUpdated,omitempty"`
-	Conditions  []Condition `json:"conditions,omitempty"`
-}
-
-type Condition struct {
-	Type               string      `json:"type"`
-	Status             string      `json:"status"`
-	LastTransitionTime metav1.Time `json:"lastTransitionTime"`
-	Reason             string      `json:"reason,omitempty"`
-	Message            string      `json:"message,omitempty"`
+	// Phase is Ready or Error.
+	Phase              string `json:"phase,omitempty"`
+	ObservedGeneration int64  `json:"observedGeneration,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 type ServiceMesh struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
-	Spec   ServiceMeshSpec   `json:"spec,omitempty"`
+	Spec   ServiceMeshSpec   `json:"spec"`
 	Status ServiceMeshStatus `json:"status,omitempty"`
 }
 

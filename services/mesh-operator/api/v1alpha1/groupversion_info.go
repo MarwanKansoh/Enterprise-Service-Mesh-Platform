@@ -1,3 +1,6 @@
+// Package v1alpha1 holds the mesh.enterprise.com/v1alpha1 API.
+// +kubebuilder:object:generate=true
+// +groupName=mesh.enterprise.com
 package v1alpha1
 
 import (

@@ -1,22 +1,22 @@
 package main
 
 import (
-	"context"
 	"flag"
-	"fmt"
 	"os"
 
-	"github.com/go-logr/logr"
+	securityv1 "istio.io/client-go/pkg/apis/security/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	meshv1alpha1 "github.com/enterprise-mesh/operator/api/v1alpha1"
 	"github.com/enterprise-mesh/operator/controllers"
-	istiosecurity "istio.io/client-go/pkg/clientset/versioned/scheme"
 )
 
 var (
@@ -27,7 +27,7 @@ var (
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(meshv1alpha1.AddToScheme(scheme))
-	utilruntime.Must(istiosecurity.AddToScheme(scheme))
+	utilruntime.Must(securityv1.AddToScheme(scheme))
 }
 
 func main() {
@@ -38,7 +38,7 @@ func main() {
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metric endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false, "Enable leader election for controller manager.")
-	
+
 	opts := zap.Options{
 		Development: true,
 	}
@@ -49,11 +49,13 @@ func main() {
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                 scheme,
-		MetricsBindAddress:     metricsAddr,
-		Port:                   9443,
+		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         enableLeaderElection,
 		LeaderElectionID:       "mesh-operator.enterprise.com",
+		// Read service accounts directly: caching them would need permission to
+		// list and watch every account in the cluster.
+		Client: client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.ServiceAccount{}}}},
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
@@ -63,18 +65,8 @@ func main() {
 	if err = (&controllers.ServiceMeshReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
-		Log:    ctrl.Log.WithName("controllers").WithName("ServiceMesh"),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "ServiceMesh")
-		os.Exit(1)
-	}
-
-	if err = (&controllers.MeshPolicyReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Log:    ctrl.Log.WithName("controllers").WithName("MeshPolicy"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "unable to create controller", "controller", "MeshPolicy")
 		os.Exit(1)
 	}
 
