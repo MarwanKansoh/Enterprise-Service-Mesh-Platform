@@ -1,0 +1,4 @@
+.local/
+services/mesh-operator/bin/
+.DS_Store
+.superpowers/

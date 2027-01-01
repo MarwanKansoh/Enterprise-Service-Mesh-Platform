@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Runs one command against the selected cluster.
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+
+[ $# -gt 0 ] || die "Usage: with-cluster <command...>"
+use_cluster
+exec "$@"

@@ -1,6 +1,6 @@
 # Enterprise Service Mesh Platform Makefile
 
-.PHONY: help install validate deploy clean test
+.PHONY: help install validate deploy clean test local-tools local-cluster local-down
 
 # Variables
 CLUSTER_NAME ?= mesh-cluster
@@ -31,6 +31,17 @@ terraform-plan: ## Plan Terraform deployment
 
 terraform-apply: ## Apply Terraform configuration
 	cd infra/eks && terraform apply -auto-approve
+
+##@ Local cluster
+
+local-tools: ## Download the pinned kind and Istio into .local/
+	./scripts/local.sh tools
+
+local-cluster: ## Create the local kind cluster
+	./scripts/local.sh cluster
+
+local-down: ## Delete the local kind cluster
+	./scripts/local.sh down
 
 ##@ Service Mesh
 
@@ -118,8 +129,9 @@ rollback: ## Rollback service (requires SERVICE_NAME)
 
 ##@ Development
 
-test: ## Run tests
+test: local-tools ## Run tests
 	@echo "🧪 Running tests"
+	tests/unit/run.sh
 	cd services/mesh-operator && go test ./...
 
 lint: ## Run linting

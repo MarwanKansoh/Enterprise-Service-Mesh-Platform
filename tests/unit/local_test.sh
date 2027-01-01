@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+. "$(dirname "$0")/helpers.sh"
+
+# local_sh <subcommand>: sets $status and $out
+local_sh() {
+  status=0
+  out=$("$REPO/scripts/local.sh" "$1" 2>&1) || status=$?
+}
+
+free_port() {
+  while :; do
+    port=$((20000 + RANDOM % 20000))
+    nc -z 127.0.0.1 "$port" >/dev/null 2>&1 || break
+  done
+  echo "$port"
+}
+
+docker_down() {
+  stub docker '[ "$1" != info ]'
+  local_sh up
+  [ "$status" -eq 1 ] || fail "status $status: $out"
+  case $out in *"Docker is not running"*) ;; *) fail "output: $out" ;; esac
+  [ ! -e "$TMP/kind.log" ] || fail "kind was called"
+}
+
+port_in_use() {
+  port=$(free_port)
+  nc -lk 127.0.0.1 "$port" >/dev/null 2>&1 &
+  listener=$!
+  trap 'kill $listener' EXIT
+  . "$REPO/scripts/lib.sh"
+  wait_for 10 "the listener" nc -z 127.0.0.1 "$port"
+  export MESH_HTTP_PORT=$(free_port) MESH_HTTPS_PORT=$port
+  local_sh up
+  [ "$status" -eq 1 ] || fail "status $status: $out"
+  case $out in *"$port"*) ;; *) fail "output: $out" ;; esac
+  case $out in *MESH_HTTPS_PORT*) ;; *) fail "output: $out" ;; esac
+  [ ! -e "$TMP/kind.log" ] || fail "kind was called"
+}
+
+down_only_named_cluster() {
+  local_sh down
+  [ "$status" -eq 0 ] || fail "status $status: $out"
+  calls=$(grep '^delete' "$TMP/kind.log")
+  [ "$calls" = "delete cluster --name mesh-local" ] || fail "calls: $calls"
+}
+
+bad_checksum() {
+  # curl -o <file>: write a payload, and a checksum that does not match it
+  stub curl 'while [ $# -gt 0 ]; do [ "$1" = -o ] && file=$2; shift; done
+echo 0000000000000000000000000000000000000000000000000000000000000000 > "$file"'
+  local_sh tools
+  [ "$status" -eq 1 ] || fail "status $status: $out"
+  case $out in *"Checksum mismatch"*) ;; *) fail "output: $out" ;; esac
+  left=$(find "$REPO/.local" -type f)
+  [ -z "$left" ] || fail "left behind: $left"
+}
+
+run_test docker_down
+run_test port_in_use
+run_test down_only_named_cluster
+run_test bad_checksum
+exit $FAILED
