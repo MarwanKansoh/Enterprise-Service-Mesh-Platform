@@ -1,0 +1,52 @@
+# The local kind cluster: one replica of everything, small requests, no egress
+# gateway, every request traced.
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+spec:
+  meshConfig:
+    defaultConfig:
+      tracing:
+        sampling: 100
+  components:
+    pilot:
+      k8s:
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+        hpaSpec:
+          minReplicas: 1
+          maxReplicas: 1
+    ingressGateways:
+    - name: istio-ingressgateway
+      enabled: true
+      k8s:
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+        hpaSpec:
+          minReplicas: 1
+          maxReplicas: 1
+        # The node ports are the ones infra/local/kind.yaml maps to this machine.
+        service:
+          type: NodePort
+          ports:
+          - port: 15021
+            targetPort: 15021
+            name: status-port
+          - port: 80
+            targetPort: 8080
+            nodePort: 30080
+            name: http2
+          - port: 443
+            targetPort: 8443
+            nodePort: 30443
+            name: https
+  values:
+    global:
+      proxy:
+        resources:
+          requests:
+            cpu: 10m
+            memory: 64Mi

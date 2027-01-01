@@ -1,0 +1,20 @@
+# Settings shared by production and local. install.sh layers values-prod.yaml or
+# values-local.yaml on top.
+apiVersion: install.istio.io/v1alpha1
+kind: IstioOperator
+spec:
+  profile: default
+  meshConfig:
+    trustDomain: cluster.local
+    enableTracing: true
+    defaultConfig:
+      holdApplicationUntilProxyStarts: true
+    extensionProviders:
+    - name: jaeger
+      opentelemetry:
+        service: jaeger-collector.istio-system.svc.cluster.local
+        port: 4317
+  values:
+    pilot:
+      env:
+        PILOT_SCOPE_GATEWAY_TO_NAMESPACE: "true"

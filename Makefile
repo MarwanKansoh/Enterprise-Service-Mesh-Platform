@@ -47,12 +47,12 @@ local-down: ## Delete the local kind cluster
 
 istio-install: ## Install Istio service mesh
 	@echo "🕸️  Installing Istio on $(CLUSTER_NAME)"
-	cd infra/istio && ./install.sh $(CLUSTER_NAME) $(ENVIRONMENT)
+	./infra/istio/install.sh $(CLUSTER_NAME) $(ENVIRONMENT)
 
 istio-uninstall: ## Uninstall Istio service mesh
 	@echo "🗑️  Uninstalling Istio"
-	istioctl uninstall --purge -y
-	kubectl delete namespace istio-system
+	./scripts/with-cluster istioctl uninstall --purge -y
+	./scripts/with-cluster kubectl delete namespace istio-system
 
 policies-apply: ## Apply security policies
 	@echo "🔒 Applying security policies"

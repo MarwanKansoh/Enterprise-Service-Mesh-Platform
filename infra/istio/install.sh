@@ -1,53 +1,41 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Installs Istio on the selected cluster.
+# Usage: install.sh [cluster-name] [prod|local]
 set -euo pipefail
+. "$(dirname "$0")/../../scripts/lib.sh"
 
-ISTIO_VERSION="1.20.0"
-CLUSTER_NAME=${1:-"mesh-cluster"}
-ENVIRONMENT=${2:-"prod"}
+CLUSTER_NAME=${1:-mesh-cluster}
+ENVIRONMENT=${2:-prod}
+case $ENVIRONMENT in
+  prod | local) ;;
+  *) die "Unknown environment '$ENVIRONMENT': use prod or local" ;;
+esac
+PROFILES=$REPO_ROOT/infra/istio
 
-echo "Installing Istio ${ISTIO_VERSION} on cluster ${CLUSTER_NAME}"
+use_cluster
+found=$(istioctl version --remote=false --short) ||
+  die "istioctl not found. Run 'make local-tools'."
+[ "$found" = "client version: $ISTIO_VERSION" ] ||
+  die "Need istioctl $ISTIO_VERSION, found '$found'. Run 'make local-tools'."
 
-# Download and install istioctl
-curl -L https://istio.io/downloadIstio | ISTIO_VERSION=${ISTIO_VERSION} sh -
-export PATH="$PWD/istio-${ISTIO_VERSION}/bin:$PATH"
+echo "Installing Istio $ISTIO_VERSION ($ENVIRONMENT) for $CLUSTER_NAME"
 
-# Create istio-system namespace
-kubectl create namespace istio-system --dry-run=client -o yaml | kubectl apply -f -
+# istio-system must not get sidecars of its own.
+kubectl get namespace istio-system >/dev/null 2>&1 || kubectl create namespace istio-system
+kubectl label namespace istio-system istio-injection-
 
-# Label namespace for injection
-kubectl label namespace istio-system istio-injection=enabled --overwrite
+istioctl install -y \
+  -f "$PROFILES/values-common.yaml" \
+  -f "$PROFILES/values-$ENVIRONMENT.yaml" \
+  --set "values.global.multiCluster.clusterName=$CLUSTER_NAME"
 
-# Install Istio with custom configuration
-istioctl install --set values.pilot.env.EXTERNAL_ISTIOD=false \
-  --set values.global.meshID=mesh1 \
-  --set values.global.multiCluster.clusterName=${CLUSTER_NAME} \
-  --set values.global.network=network1 \
-  --filename values-${ENVIRONMENT}.yaml \
-  --verify
+available() {
+  kubectl -n istio-system wait --for=condition=Available "deployment/$1" --timeout=5s >/dev/null 2>&1
+}
+deployments="istiod istio-ingressgateway"
+[ "$ENVIRONMENT" = local ] || deployments="$deployments istio-egressgateway"
+for deployment in $deployments; do
+  wait_for 300 "$deployment to be Available" available "$deployment"
+done
 
-# Install Istio addons
-kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.20/samples/addons/prometheus.yaml
-kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.20/samples/addons/grafana.yaml
-kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.20/samples/addons/jaeger.yaml
-kubectl apply -f https://raw.githubusercontent.com/istio/istio/release-1.20/samples/addons/kiali.yaml
-
-# Wait for deployments
-kubectl wait --for=condition=available --timeout=600s deployment/istiod -n istio-system
-kubectl wait --for=condition=available --timeout=600s deployment/istio-ingressgateway -n istio-system
-kubectl wait --for=condition=available --timeout=600s deployment/istio-egressgateway -n istio-system
-
-# Enable automatic mTLS
-kubectl apply -f - <<EOF
-apiVersion: security.istio.io/v1beta1
-kind: PeerAuthentication
-metadata:
-  name: default
-  namespace: istio-system
-spec:
-  mtls:
-    mode: STRICT
-EOF
-
-echo "Istio installation completed successfully"
-echo "Verifying installation..."
-istioctl verify-install
+echo "Istio $ISTIO_VERSION is installed"
