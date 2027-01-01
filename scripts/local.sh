@@ -105,8 +105,23 @@ install_istio() {
     rm -rf "$dir"
     mv "$STAGING/istio-$ISTIO_VERSION" "$dir"
   fi
+  write_istioctl_wrapper
+}
+
+# istioctl caches under $HOME/.kube whatever KUBECACHEDIR says, so the local
+# cluster gets a HOME inside .local/. With MESH_KUBECONFIG the real one stays,
+# as that cluster's credential helper may need it.
+write_istioctl_wrapper() {
   mkdir -p "$LOCAL_DIR/bin"
-  ln -sfn "../istio-$ISTIO_VERSION/bin/istioctl" "$LOCAL_DIR/bin/istioctl"
+  # Moved into place: writing to an existing link would overwrite its target.
+  cat >"$LOCAL_DIR/bin/istioctl.new" <<EOF
+#!/bin/sh
+local_dir=\$(cd "\$(dirname "\$0")/.." && pwd) || exit 1
+[ -n "\${MESH_KUBECONFIG:-}" ] || HOME=\$local_dir/home
+exec "\$local_dir/istio-$ISTIO_VERSION/bin/istioctl" "\$@"
+EOF
+  chmod +x "$LOCAL_DIR/bin/istioctl.new"
+  mv -f "$LOCAL_DIR/bin/istioctl.new" "$LOCAL_DIR/bin/istioctl"
 }
 
 cmd_tools() {

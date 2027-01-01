@@ -65,9 +65,26 @@ unbound_variable_fails() {
   [ "$status" -ne 0 ] || fail "status 0: $out"
 }
 
+# istioctl ignores KUBECACHEDIR and caches under $HOME/.kube.
+istioctl_keeps_out_of_home() {
+  . "$REPO/scripts/lib.sh"
+  mkdir -p "$LOCAL_DIR/bin" "$LOCAL_DIR/istio-$ISTIO_VERSION/bin"
+  printf '#!/bin/sh\necho "kind v%s test"\n' "$KIND_VERSION" >"$LOCAL_DIR/bin/kind"
+  printf '#!/bin/sh\necho "$HOME $*"\n' >"$LOCAL_DIR/istio-$ISTIO_VERSION/bin/istioctl"
+  chmod +x "$LOCAL_DIR/bin/kind" "$LOCAL_DIR/istio-$ISTIO_VERSION/bin/istioctl"
+  local_sh tools
+  [ "$status" -eq 0 ] || fail "status $status: $out"
+  got=$("$LOCAL_DIR/bin/istioctl" a "b c")
+  [ "$got" = "$LOCAL_DIR/home a b c" ] || fail "local cluster: $got"
+  # Another cluster's credential helper may need the real $HOME.
+  got=$(MESH_KUBECONFIG=/some/file "$LOCAL_DIR/bin/istioctl")
+  [ "$got" = "$HOME " ] || fail "other cluster: $got"
+}
+
 run_test docker_down
 run_test port_in_use
 run_test down_only_named_cluster
 run_test bad_checksum
 run_test unbound_variable_fails
+run_test istioctl_keeps_out_of_home
 exit $FAILED
