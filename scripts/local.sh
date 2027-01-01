@@ -11,7 +11,16 @@ export KUBECONFIG="$LOCAL_DIR/kubeconfig"
 export PATH="$LOCAL_DIR/bin:$PATH"
 
 STAGING=""
-trap '[ -z "$STAGING" ] || rm -rf "$STAGING"' EXIT
+COMPLETED=""
+# Bash 3.2 exits 0 on an unbound variable when an EXIT trap is set, so success
+# is reported only if the script got to its end.
+on_exit() {
+  local status=$?
+  [ -z "$STAGING" ] || rm -rf "$STAGING"
+  if [ "$status" -eq 0 ] && [ -z "$COMPLETED" ]; then status=1; fi
+  exit "$status"
+}
+trap on_exit EXIT
 
 check_docker() {
   docker info >/dev/null 2>&1 || die "Docker is not running. Start Docker and try again."
@@ -148,3 +157,4 @@ case ${1:-} in
   cluster) cmd_cluster ;;
   *) die "Usage: local.sh <up|down|tools|cluster>" ;;
 esac
+COMPLETED=1

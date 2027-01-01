@@ -56,8 +56,18 @@ echo 0000000000000000000000000000000000000000000000000000000000000000 > "$file"'
   [ -z "$left" ] || fail "left behind: $left"
 }
 
+# An error that Bash 3.2 would turn into exit 0 because of the EXIT trap.
+unbound_variable_fails() {
+  sed '/^LOCAL_CLUSTER=/d' "$REPO/scripts/lib.sh" >"$TMP/lib.sh"
+  cp "$TMP/lib.sh" "$REPO/scripts/lib.sh"
+  local_sh down
+  case $out in *"unbound variable"*) ;; *) fail "output: $out" ;; esac
+  [ "$status" -ne 0 ] || fail "status 0: $out"
+}
+
 run_test docker_down
 run_test port_in_use
 run_test down_only_named_cluster
 run_test bad_checksum
+run_test unbound_variable_fails
 exit $FAILED

@@ -27,8 +27,10 @@ setup() {
 run_test() {
   TMP=$(mktemp -d)
   TMP=$(cd "$TMP" && pwd -P)
-  ( set -eu; setup; "$1" ) > "$TMP/output" 2>&1
-  if [ $? -eq 0 ]; then
+  # Bash 3.2 exits 0 on an unbound variable when an EXIT trap is set, so a
+  # test passes only if it also got to the end.
+  ( set -eu; setup; "$1"; : > "$TMP/completed" ) > "$TMP/output" 2>&1
+  if [ $? -eq 0 ] && [ -e "$TMP/completed" ]; then
     echo "ok   $1"
   else
     echo "FAIL $1"
