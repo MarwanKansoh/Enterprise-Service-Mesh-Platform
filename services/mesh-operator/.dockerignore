@@ -1,0 +1,5 @@
+bin/
+deploy/
+Dockerfile
+.dockerignore
+**/*_test.go

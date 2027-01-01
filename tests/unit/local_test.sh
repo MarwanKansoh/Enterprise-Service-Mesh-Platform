@@ -81,10 +81,72 @@ istioctl_keeps_out_of_home() {
   [ "$got" = "$HOME " ] || fail "other cluster: $got"
 }
 
+# Stubs for "images": docker and kind log their calls, and kubectl reports the
+# deployment as present only if $STUB_DEPLOYMENT is set.
+images_stubs() {
+  touch "$REPO/.local/kubeconfig"
+  stub docker "echo \"\$*\" >> '$TMP/docker.log'"
+  stub kubectl "echo \"\$*\" >> '$TMP/kubectl.log'
+case \"\$*\" in
+  'config current-context') echo \"\${STUB_CONTEXT:-kind-mesh-local}\" ;;
+  *'get deployment'*) [ -z \"\${STUB_DEPLOYMENT:-}\" ] || echo deployment.apps/mesh-operator ;;
+esac"
+}
+
+images_builds_and_loads() {
+  images_stubs
+  local_sh images
+  [ "$status" -eq 0 ] || fail "status $status: $out"
+  grep -q '^build .*--tag mesh-operator:dev .*/services/mesh-operator$' "$TMP/docker.log" ||
+    fail "docker: $(cat "$TMP/docker.log")"
+  [ "$(cat "$TMP/kind.log")" = "load docker-image mesh-operator:dev --name mesh-local" ] ||
+    fail "kind: $(cat "$TMP/kind.log")"
+  ! grep -q restart "$TMP/kubectl.log" || fail "restarted a missing deployment"
+}
+
+images_restarts_running_deployment() {
+  images_stubs
+  export STUB_DEPLOYMENT=1
+  local_sh images
+  [ "$status" -eq 0 ] || fail "status $status: $out"
+  grep -qx -- '-n mesh-system rollout restart deployment.apps/mesh-operator' "$TMP/kubectl.log" ||
+    fail "kubectl: $(cat "$TMP/kubectl.log")"
+}
+
+images_build_failure() {
+  images_stubs
+  stub docker '[ "$1" != build ]'
+  local_sh images
+  [ "$status" -eq 1 ] || fail "status $status: $out"
+  [ ! -e "$TMP/kind.log" ] || fail "loaded after a failed build"
+}
+
+images_load_failure() {
+  images_stubs
+  export STUB_DEPLOYMENT=1
+  stub kind 'exit 1'
+  local_sh images
+  [ "$status" -eq 1 ] || fail "status $status: $out"
+  ! grep -q restart "$TMP/kubectl.log" || fail "restarted after a failed load"
+}
+
+images_only_local_cluster() {
+  images_stubs
+  export STUB_CONTEXT=prod
+  local_sh images
+  [ "$status" -eq 1 ] || fail "status $status: $out"
+  [ ! -e "$TMP/docker.log" ] || ! grep -q '^build' "$TMP/docker.log" || fail "built: $out"
+}
+
 run_test docker_down
 run_test port_in_use
 run_test down_only_named_cluster
 run_test bad_checksum
 run_test unbound_variable_fails
 run_test istioctl_keeps_out_of_home
+run_test images_builds_and_loads
+run_test images_restarts_running_deployment
+run_test images_build_failure
+run_test images_load_failure
+run_test images_only_local_cluster
 exit $FAILED

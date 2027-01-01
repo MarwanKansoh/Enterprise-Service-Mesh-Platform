@@ -1,6 +1,6 @@
 # Enterprise Service Mesh Platform Makefile
 
-.PHONY: help install validate deploy clean test local-tools local-cluster local-down
+.PHONY: help install validate deploy clean test local-tools local-cluster local-down operator-deploy operator-logs
 
 # Variables
 CLUSTER_NAME ?= mesh-cluster
@@ -80,10 +80,12 @@ operator-build: ## Build mesh operator
 
 operator-deploy: ## Deploy mesh operator
 	@echo "🚀 Deploying mesh operator"
-	cd services/mesh-operator && kubectl apply -f deploy/
+	./scripts/with-cluster kubectl apply -f services/mesh-operator/deploy/namespace.yaml
+	./scripts/with-cluster kubectl apply -f services/mesh-operator/deploy/
+	./scripts/with-cluster kubectl -n mesh-system rollout status deployment/mesh-operator --timeout=120s
 
 operator-logs: ## View operator logs
-	kubectl logs -n mesh-system deployment/mesh-operator -f
+	./scripts/with-cluster kubectl logs -n mesh-system deployment/mesh-operator -f
 
 ##@ Observability
 

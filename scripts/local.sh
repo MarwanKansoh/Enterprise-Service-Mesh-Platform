@@ -10,6 +10,12 @@ MESH_HTTPS_PORT=${MESH_HTTPS_PORT:-8443}
 export KUBECONFIG="$LOCAL_DIR/kubeconfig"
 export PATH="$LOCAL_DIR/bin:$PATH"
 
+# Every image the repo builds, one per line:
+# <image> <build context> <namespace> <deployment that runs it>
+IMAGES="
+mesh-operator:dev services/mesh-operator mesh-system mesh-operator
+"
+
 STAGING=""
 COMPLETED=""
 # Bash 3.2 exits 0 on an unbound variable when an EXIT trap is set, so success
@@ -158,6 +164,32 @@ cmd_cluster() {
   create_cluster
 }
 
+# Builds and loads one image. A deployment that runs it is restarted, because an
+# unchanged tag would leave its pods on the old image.
+load_image() {
+  local image=$1 context=$2 namespace=$3 deployment=$4 found
+  docker build --quiet --tag "$image" "$REPO_ROOT/$context" &&
+    kind load docker-image "$image" --name "$LOCAL_CLUSTER" &&
+    found=$(kubectl -n "$namespace" get deployment "$deployment" --ignore-not-found -o name) &&
+    { [ -z "$found" ] || kubectl -n "$namespace" rollout restart "$found"; }
+}
+
+cmd_images() {
+  local image context namespace deployment pid pids="" failed=""
+  check_docker
+  command -v kind >/dev/null 2>&1 || install_kind
+  use_local_cluster
+  while read -r image context namespace deployment; do
+    [ -n "$image" ] || continue
+    load_image "$image" "$context" "$namespace" "$deployment" </dev/null &
+    pids="$pids $!"
+  done <<<"$IMAGES"
+  for pid in $pids; do
+    wait "$pid" || failed=1
+  done
+  [ -z "$failed" ] || die "Not every image was built and loaded; see the errors above."
+}
+
 cmd_down() {
   check_docker
   command -v kind >/dev/null 2>&1 || install_kind
@@ -170,6 +202,7 @@ case ${1:-} in
   down) cmd_down ;;
   tools) cmd_tools ;;
   cluster) cmd_cluster ;;
-  *) die "Usage: local.sh <up|down|tools|cluster>" ;;
+  images) cmd_images ;;
+  *) die "Usage: local.sh <up|down|tools|cluster|images>" ;;
 esac
 COMPLETED=1

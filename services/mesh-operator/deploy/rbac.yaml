@@ -1,0 +1,37 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mesh-operator
+  namespace: mesh-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mesh-operator
+rules:
+  - apiGroups: ["mesh.enterprise.com"]
+    resources: ["servicemeshes"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["mesh.enterprise.com"]
+    resources: ["servicemeshes/status"]
+    verbs: ["update"]
+  # Read without a cache, so no list or watch.
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["get", "create"]
+  - apiGroups: ["security.istio.io"]
+    resources: ["peerauthentications", "authorizationpolicies"]
+    verbs: ["get", "list", "watch", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mesh-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mesh-operator
+subjects:
+  - kind: ServiceAccount
+    name: mesh-operator
+    namespace: mesh-system

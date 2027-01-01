@@ -1,0 +1,5 @@
+# No sidecar injection: the operator talks only to the API server.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mesh-system
