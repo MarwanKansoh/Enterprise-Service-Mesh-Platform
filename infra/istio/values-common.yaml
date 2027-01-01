@@ -7,6 +7,10 @@ spec:
   meshConfig:
     trustDomain: cluster.local
     enableTracing: true
+    # Envoy writes access logs to stdout.
+    defaultProviders:
+      accessLogging:
+      - envoy
     defaultConfig:
       holdApplicationUntilProxyStarts: true
     extensionProviders:

@@ -66,6 +66,8 @@ shared_settings() {
       opentelemetry: {service: "jaeger-collector.istio-system.svc.cluster.local", port: 4317}}]'
     mesh "$env" '.trustDomain == "cluster.local" and .enableTracing == true'
     mesh "$env" '.defaultConfig.holdApplicationUntilProxyStarts == true'
+    # Logs only: tracing and metrics providers are the Telemetry resource's job.
+    mesh "$env" '.defaultProviders == {accessLogging: ["envoy"]}'
     object "$env" Deployment istiod '.spec.template.spec.containers[0].env
       | any(.name == "PILOT_SCOPE_GATEWAY_TO_NAMESPACE" and .value == "true")'
     object "$env" Deployment istio-ingressgateway '.metadata.namespace == "istio-system"
